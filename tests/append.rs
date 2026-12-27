@@ -6,7 +6,7 @@ use lance::{
         transaction::{Operation, Transaction},
     },
 };
-use lance_idempotent_commit::{APPEND_KEY, AppendToken, CommitOutcome::*, Error};
+use lance_idempotent_commit::{APPEND_KEY, AppendToken, CommitOutcome::*, Error, PreparedAppend};
 use std::{collections::HashMap, sync::Arc};
 
 fn batch(value: i32) -> RecordBatch {
@@ -188,4 +188,129 @@ async fn missing_history_is_not_a_negative_lookup() {
         Err(Error::Lance(_))
     ));
     assert_eq!(Dataset::open(base.uri()).await.unwrap().version_id(), 3);
+}
+
+#[tokio::test]
+async fn resume_before_staging_and_after_lost_response() {
+    let (_dir, base) = create().await;
+    let key = "job/../partition 1";
+    let PreparedAppend::Ready { token, .. } =
+        AppendToken::prepare(base.clone(), key).await.unwrap()
+    else {
+        panic!()
+    };
+    // Crash before staging, then another writer advances HEAD.
+    let other = AppendToken::new(&base, "other").unwrap();
+    other
+        .commit(base.clone(), stage(&base, 2).await)
+        .await
+        .unwrap();
+    let latest = Arc::new(Dataset::open(base.uri()).await.unwrap());
+    let PreparedAppend::Ready {
+        token: restored,
+        snapshot,
+    } = AppendToken::prepare(latest.clone(), key).await.unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(restored, token);
+    assert_eq!(snapshot.version_id(), 1);
+    let txn = stage(&snapshot, 3).await;
+    assert_eq!(
+        restored
+            .commit_with(snapshot.clone(), txn.clone(), |builder| builder
+                .with_skip_auto_cleanup(true))
+            .await
+            .unwrap(),
+        Committed(3)
+    );
+    assert_eq!(
+        token
+            .commit_with(snapshot, txn, |builder| builder.with_max_retries(5))
+            .await
+            .unwrap(),
+        AlreadyCommitted(3)
+    );
+    let head = Arc::new(Dataset::open(base.uri()).await.unwrap());
+    let next = AppendToken::new(&head, "next").unwrap();
+    next.commit(head.clone(), stage(&head, 4).await)
+        .await
+        .unwrap();
+    assert!(matches!(
+        AppendToken::prepare(latest, key).await.unwrap(),
+        PreparedAppend::AlreadyCommitted(3)
+    ));
+    assert_eq!(Dataset::open(base.uri()).await.unwrap().version_id(), 4);
+}
+
+#[tokio::test]
+async fn racing_initializers_share_the_same_snapshot() {
+    let (_dir, base) = create().await;
+    let other = AppendToken::new(&base, "other").unwrap();
+    other
+        .commit(base.clone(), stage(&base, 2).await)
+        .await
+        .unwrap();
+    let head = Arc::new(Dataset::open(base.uri()).await.unwrap());
+    let (left, right) = tokio::join!(
+        AppendToken::prepare(base, "race"),
+        AppendToken::prepare(head, "race")
+    );
+    let PreparedAppend::Ready {
+        token: a,
+        snapshot: x,
+    } = left.unwrap()
+    else {
+        panic!()
+    };
+    let PreparedAppend::Ready {
+        token: b,
+        snapshot: y,
+    } = right.unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(a, b);
+    assert_eq!(x.version_id(), y.version_id());
+    let (first, second) = tokio::join!(stage(&x, 7), stage(&y, 8));
+    let (left, right) = tokio::join!(a.commit(x, first), b.commit(y, second));
+    assert!(matches!(
+        (left.unwrap(), right.unwrap()),
+        (Committed(3), AlreadyCommitted(3)) | (AlreadyCommitted(3), Committed(3))
+    ));
+}
+
+#[tokio::test]
+async fn corrupt_checkpoint_is_never_replaced() {
+    let (dir, base) = create().await;
+    AppendToken::prepare(base.clone(), "one").await.unwrap();
+    let only_entry = |path| {
+        std::fs::read_dir(path)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+    };
+    let path = only_entry(only_entry(dir.path().join("_append_keys/v1")));
+    std::fs::write(&path, b"{").unwrap();
+    assert!(matches!(
+        AppendToken::prepare(base, "one").await,
+        Err(Error::InvalidCheckpoint)
+    ));
+    assert_eq!(std::fs::read(path).unwrap(), b"{");
+}
+
+#[tokio::test]
+async fn native_builder_options_and_idempotency_both_apply() {
+    let (_dir, base) = create().await;
+    let token = AppendToken::new(&base, "configured").unwrap();
+    let txn = stage(&base, 1).await;
+    // Lance disallows idempotency on detached commits. Ignoring the callback
+    // or dropping the native idempotency setting would publish a version.
+    let result = token
+        .commit_with(base.clone(), txn, |builder| builder.with_detached(true))
+        .await;
+    assert!(matches!(result, Err(Error::Lance(_))));
+    assert_eq!(base.latest_version_id().await.unwrap(), 1);
 }

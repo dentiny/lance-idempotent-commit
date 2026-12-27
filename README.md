@@ -4,7 +4,29 @@ Retry a staged append to an existing Lance dataset after a timeout, worker
 restart or duplicate delivery. The winning commit version stays the same even
 if another writer has advanced the dataset. Requires Lance 15 and Arrow 59.
 
-## Write protocol
+## Dataset-managed checkpoints
+
+Call `AppendToken::prepare(dataset, key)` before reading input on every attempt.
+Use a stable key for one logical append and a new key for changed input.
+The first attempt uses an atomic create in the dataset’s object store. Only the
+branch and key are hashed for the path. No input rows are hashed.
+
+- `PreparedAppend::Ready { token, snapshot }` supplies the original snapshot for
+  staging. Submit the staged transaction with `token.commit` or use
+  `token.commit_with` to configure Lance’s commit handler, session or retry options.
+  The token applies the idempotency property after customization.
+- `PreparedAppend::AlreadyCommitted(version)` means the previous attempt won.
+  Return success without reading input or staging fragments again.
+
+The store must support conditional creation. Keep `_append_keys/v1/` and Lance
+history for as long as a job can retry. The checkpoint contains the dataset URI
+and key in plain text. Keep credentials and secrets out of both. A checkpoint
+records the starting snapshot only. Lance transaction history establishes success.
+
+## Caller-managed checkpoints
+
+Use this alternative when a job store already persists tokens. Choose one
+checkpoint strategy for the entire lifetime of a logical append.
 
 1. Allocate a unique key for the logical batch, such as a job ID and partition
    number. Create `AppendToken::new(&dataset, key)` **once** and persist it
