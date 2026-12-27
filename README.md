@@ -4,11 +4,6 @@ Retry a staged append to an existing Lance dataset after a timeout, worker
 restart or duplicate delivery. The winning commit version stays the same even
 if another writer has advanced the dataset. Requires Lance 15 and Arrow 59.
 
-Run the [local example](examples/retry.rs) with `cargo run --locked --example retry`.
-It saves the token, commits a batch, discards the acknowledgement, reopens the
-dataset and submits the same transaction again. Expect `AlreadyCommitted(2)`
-and two total rows, including the initial row.
-
 ## Write protocol
 
 1. Allocate a unique key for the logical batch, such as a job ID and partition
