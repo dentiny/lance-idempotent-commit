@@ -4,7 +4,6 @@
 //! one logical batch must reuse that token. Lance checks the key during commit,
 //! including conflict resolution, so there is no separate check-then-write race.
 //! Retain the base version and subsequent history for the entire retry window.
-#![forbid(unsafe_code)]
 
 use std::sync::Arc;
 
