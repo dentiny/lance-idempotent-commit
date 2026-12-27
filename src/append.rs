@@ -125,7 +125,20 @@ impl AppendToken {
     pub async fn commit(
         &self,
         dataset: Arc<Dataset>,
+        transaction: Transaction,
+    ) -> Result<CommitOutcome, Error> {
+        self.commit_with(dataset, transaction, std::convert::identity)
+            .await
+    }
+
+    /// Configure the destination's native commit builder before publication.
+    /// Keep the supplied destination and return the configured builder. The
+    /// token installs its idempotency property after configuration.
+    pub async fn commit_with(
+        &self,
+        dataset: Arc<Dataset>,
         mut transaction: Transaction,
+        configure: impl FnOnce(CommitBuilder<'static>) -> CommitBuilder<'static>,
     ) -> Result<CommitOutcome, Error> {
         self.validate(&dataset)?;
         let Operation::Append { fragments } = &transaction.operation else {
@@ -153,7 +166,7 @@ impl AppendToken {
         }
         properties.insert(APPEND_KEY.to_owned(), self.key.clone());
 
-        match CommitBuilder::new(dataset)
+        match configure(CommitBuilder::new(dataset))
             .with_append_idempotency_property(APPEND_KEY)
             .execute(transaction)
             .await

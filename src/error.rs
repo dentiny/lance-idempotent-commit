@@ -18,6 +18,10 @@ pub enum Error {
     ConflictingKey,
     #[error("transaction history is unavailable at version {0}")]
     MissingHistory(u64),
+    #[error("invalid append checkpoint")]
+    InvalidCheckpoint,
+    #[error("append checkpoint storage failed: {0}")]
+    Storage(#[from] object_store::Error),
     #[error(transparent)]
     Lance(#[from] lance::Error),
 }

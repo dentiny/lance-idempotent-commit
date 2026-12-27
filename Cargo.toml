@@ -8,13 +8,15 @@ repository = "https://github.com/dentiny/lance-idempotent-commit"
 description = "Idempotent append commits for Lance datasets"
 
 [dependencies]
+blake3 = "1"
+object_store = { version = "0.14.2", default-features = false }
 lance = { version = "15.0.0", default-features = false }
 lance-table = "15.0.0"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 
 [dev-dependencies]
 arrow-array = "59.3.3"
-serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
