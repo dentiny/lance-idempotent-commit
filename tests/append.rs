@@ -135,3 +135,57 @@ async fn invalid_inputs_publish_nothing() {
         assert_eq!(Dataset::open(dataset.uri()).await.unwrap().version_id(), 1);
     }
 }
+
+#[tokio::test]
+async fn recover_without_restaging_or_rebasing() {
+    let (_dir, base) = create().await;
+    let token = AppendToken::new(&base, "logical-batch").unwrap();
+    let other = AppendToken::new(&base, "other").unwrap();
+    other
+        .commit(base.clone(), stage(&base, 1).await)
+        .await
+        .unwrap();
+    let latest = Arc::new(Dataset::open(base.uri()).await.unwrap());
+    assert_eq!(token.committed_version(&latest).await.unwrap(), None);
+    let original = Arc::new(token.base_snapshot(&latest).await.unwrap());
+    assert_eq!(original.version_id(), token.read_version());
+    let staged = stage(&original, 2).await;
+    token.commit(latest, staged).await.unwrap();
+    // Deliberately use a stale handle, as a client would after a lost response.
+    assert_eq!(token.committed_version(&base).await.unwrap(), Some(3));
+    assert_eq!(other.committed_version(&base).await.unwrap(), Some(2));
+    assert_eq!(
+        Dataset::open(base.uri())
+            .await
+            .unwrap()
+            .count_rows(None)
+            .await
+            .unwrap(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn missing_history_is_not_a_negative_lookup() {
+    let (dir, base) = create().await;
+    let token = AppendToken::new(&base, "a").unwrap();
+    token
+        .commit(base.clone(), stage(&base, 1).await)
+        .await
+        .unwrap();
+    let winner = Arc::new(Dataset::open(base.uri()).await.unwrap());
+    let other = AppendToken::new(&winner, "b").unwrap();
+    other
+        .commit(winner.clone(), stage(&winner, 2).await)
+        .await
+        .unwrap();
+    let filename = winner.manifest_location().path.filename().unwrap();
+    std::fs::remove_file(dir.path().join("_versions").join(filename)).unwrap();
+    let latest = Arc::new(Dataset::open(base.uri()).await.unwrap());
+    assert!(token.committed_version(&latest).await.is_err());
+    assert!(matches!(
+        token.commit(latest, stage(&base, 1).await).await,
+        Err(Error::Lance(_))
+    ));
+    assert_eq!(Dataset::open(base.uri()).await.unwrap().version_id(), 3);
+}

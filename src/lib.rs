@@ -38,6 +38,8 @@ pub enum Error {
     EmptyAppend,
     #[error("the transaction already carries a different append key")]
     ConflictingKey,
+    #[error("transaction history is unavailable at version {0}")]
+    MissingHistory(u64),
     #[error(transparent)]
     Lance(#[from] lance::Error),
 }
@@ -106,6 +108,45 @@ impl AppendToken {
             return Err(Error::WrongTarget);
         }
         Ok(())
+    }
+
+    /// Reopen the exact staging snapshot after a restart, preserving the
+    /// caller's object store and session. Never silently fall back to HEAD.
+    pub async fn base_snapshot(&self, dataset: &Dataset) -> Result<Dataset, Error> {
+        self.validate(dataset)?;
+        let base = dataset.checkout_version(self.read_version).await?;
+        self.validate(&base)?;
+        Ok(base)
+    }
+
+    /// Find the winning append after a lost response, without staging data.
+    ///
+    /// Reads transactions from the original base (exclusive) to the observed
+    /// branch head. Costs one lookup per intervening version until a match.
+    /// Missing history is an error. A concurrent writer can still commit after
+    /// this snapshot, so always use this same token for a retry after `None`.
+    pub async fn committed_version(&self, dataset: &Dataset) -> Result<Option<u64>, Error> {
+        self.validate(dataset)?;
+        let head = dataset.latest_version_id().await?;
+        if head < self.read_version {
+            return Err(Error::InvalidVersion);
+        }
+        for version in self.read_version + 1..=head {
+            let txn = dataset
+                .read_transaction_by_version(version)
+                .await?
+                .ok_or(Error::MissingHistory(version))?;
+            if matches!(txn.operation, Operation::Append { .. })
+                && txn
+                    .transaction_properties
+                    .as_deref()
+                    .and_then(|properties| properties.get(APPEND_KEY))
+                    == Some(&self.key)
+            {
+                return Ok(Some(version));
+            }
+        }
+        Ok(None)
     }
 
     /// Commit fragments staged for this dataset at [`Self::read_version`].
