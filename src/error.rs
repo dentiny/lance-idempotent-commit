@@ -16,6 +16,8 @@ pub enum Error {
     EmptyAppend,
     #[error("the transaction already carries a different append key")]
     ConflictingKey,
+    #[error("transaction history is unavailable at version {0}")]
+    MissingHistory(u64),
     #[error(transparent)]
     Lance(#[from] lance::Error),
 }
