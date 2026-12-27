@@ -314,3 +314,74 @@ async fn native_builder_options_and_idempotency_both_apply() {
     assert!(matches!(result, Err(Error::Lance(_))));
     assert_eq!(base.latest_version_id().await.unwrap(), 1);
 }
+
+#[tokio::test]
+async fn lazy_retry_skips_input_and_configuration_even_after_another_append() {
+    use lance_idempotent_commit::append;
+    let (_dir, base) = create().await;
+    let outcome = append(base.clone(), "a", |snapshot| async move {
+        Ok(stage(&snapshot, 1).await)
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome, Committed(2));
+    assert_eq!(outcome.rows_committed(1), 1);
+    let latest = Arc::new(Dataset::open(base.uri()).await.unwrap());
+    let other = append(latest, "b", |snapshot| async move {
+        Ok(stage(&snapshot, 1).await)
+    })
+    .await
+    .unwrap();
+    assert_eq!(other, Committed(3));
+    let retry = append(base.clone(), "a", |_| async {
+        panic!("must not read input")
+    })
+    .await
+    .unwrap();
+    assert_eq!(retry, AlreadyCommitted(2));
+    assert_eq!(retry.rows_committed(1), 0);
+    let prepared = AppendToken::prepare(base.clone(), "a").await.unwrap();
+    assert!(prepared.snapshot().is_none());
+    let replay = prepared
+        .execute_with(
+            |_| async { panic!("must not join workers") },
+            |_| panic!("must not configure a commit"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay, AlreadyCommitted(2));
+    assert_eq!(base.latest_version_id().await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn failed_staging_reuses_base_and_does_not_publish() {
+    use lance_idempotent_commit::append;
+    let (_dir, base) = create().await;
+    let attempt = append(base.clone(), "retry", |_| async {
+        Err(lance::Error::invalid_input("failed staging"))
+    })
+    .await;
+    assert!(matches!(attempt, Err(Error::Lance(_))));
+    assert_eq!(base.latest_version_id().await.unwrap(), 1);
+    append(base.clone(), "other", |snapshot| async move {
+        Ok(stage(&snapshot, 2).await)
+    })
+    .await
+    .unwrap();
+    let latest = Arc::new(Dataset::open(base.uri()).await.unwrap());
+    let prepared = AppendToken::prepare(latest, "retry").await.unwrap();
+    let snapshot = prepared.snapshot().unwrap().clone();
+    assert_eq!(snapshot.version_id(), 1);
+    let txn = stage(&snapshot, 1).await;
+    let outcome = prepared
+        .execute_with(
+            |original| async move {
+                assert!(Arc::ptr_eq(&snapshot, &original));
+                Ok(txn)
+            },
+            |builder| builder.with_skip_auto_cleanup(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, Committed(3));
+}

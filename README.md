@@ -4,6 +4,20 @@ Retry a staged append to an existing Lance dataset after a timeout, worker
 restart or duplicate delivery. The winning commit version stays the same even
 if another writer has advanced the dataset. Requires Lance 15 and Arrow 59.
 
+## Lazy appends
+
+Call `append(dataset, key, stage)` for each attempt. The crate creates or
+recovers the checkpoint, looks for a previous winner, supplies the original
+snapshot to the staging callback and publishes the transaction through Lance.
+Open the input inside the callback and return an uncommitted append transaction.
+A known winner skips the entire callback, including input reads. Two attempts
+that start concurrently may both stage files. Only one can publish.
+
+For parallel writes use `AppendToken::prepare` at open time. Schedule workers
+only for `prepared.snapshot()` and finish with `prepared.execute_with` to
+combine their transactions and configure the native commit builder. A known
+winner skips both callbacks. Callers remain responsible for scheduling retries.
+
 ## Dataset-managed checkpoints
 
 Call `AppendToken::prepare(dataset, key)` before reading input on every attempt.
